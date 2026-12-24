@@ -41,7 +41,7 @@ with open("knowledge.txt", "r", encoding="utf-8") as file:
 # ==========================================
 # 2. チャットと音声生成の裏側処理（ストリーミング＋2段階音声再生）
 # ==========================================
-def chat_and_speak(user_message, history, use_web_search):
+def chat_and_speak(user_message, history, use_web_search, enable_audio):
     history = history or []
     if not user_message:
         yield {"text": "", "files": []}, history, None
@@ -229,9 +229,13 @@ def chat_and_speak(user_message, history, use_web_search):
         yield gr.update(), history, None
         return
 
+    # ★ 音声生成がOFFならFish Audioを呼ばずに終了（トークン消費ゼロ）
+    if not enable_audio:
+        yield gr.update(), history, None
+        return
+
     # [D] ストリーミング完了後、裏側でFish Audioの音声を生成し自動再生する
-    t_fish_start = time.time()
-    audio_path = "voice_reply.mp3"
+    t_fish_start = time.time()    audio_path = "voice_reply.mp3"
     try:
         fish_data = {
             "text": reply_text,
@@ -297,17 +301,15 @@ def send_feedback(history, feedback_text):
 # ==========================================
 # 4. Web画面（UI）のレイアウト
 # ==========================================
-with gr.Blocks(title="佐竹教授 AIチャット") as demo:
-    gr.Markdown("## 佐竹教授 AIチャットボット")
-    gr.Markdown("※本アプリは佐竹隆幸氏の著書・研究知見に基づき視点を再現する対話モデルであり、ご本人の発言ではありません。思考を問い直す議論の触媒としてご活用ください。")
-
-    chatbot = gr.Chatbot(label="会話", height=400)
-    audio_output = gr.Audio(label="音声", autoplay=True, visible=True)
-
-    use_web_search = gr.Checkbox(
-        label="🌐 最新情報をWeb検索する（時事問題・最新の話題を聞くときだけON）",
-        value=False
-    )
+with gr.Row():
+        use_web_search = gr.Checkbox(
+            label="🌐 最新情報をWeb検索する（時事問題・最新の話題を聞くときだけON）",
+            value=False
+        )
+        enable_audio = gr.Checkbox(
+            label="🔊 音声を生成する（OFFでテキストのみ）",
+            value=True  # ★初期状態をOFFにしたい場合は False に変更
+        )
     msg = gr.MultimodalTextbox(label="", placeholder="質問やファイルを添付して送信...", interactive=True)
 
     with gr.Accordion("📝 AIの回答に違和感がある場合はこちら", open=False):
