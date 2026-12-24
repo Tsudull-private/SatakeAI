@@ -177,6 +177,7 @@ def chat_and_speak(user_message, history):
         fish_req = urllib.request.Request(fish_tts_url, data=fish_req_body, method='POST')
         fish_req.add_header('Authorization', f'Bearer {FISH_AUDIO_API_KEY}')
         fish_req.add_header('Content-Type', 'application/json')
+        fish_req.add_header('model', 's2.1-pro')  # ★ここを1行追加
         
         with urllib.request.urlopen(fish_req, context=ctx) as f_response:
             with open(audio_path, "wb") as f:
