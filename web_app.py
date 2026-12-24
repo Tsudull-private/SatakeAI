@@ -274,9 +274,9 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
         return
 
     # ★ 音声生成がOFFならFish Audioを呼ばずに終了（トークン消費ゼロ）
-  if not enable_audio:
-        yield gr.update(), history, None
-        return
+    if not enable_audio:          # ← 半角スペース4つ（上の if と縦を揃える）
+        yield gr.update(), history, None  # ← 半角スペース8つ
+        return                            # ← 半角スペース8つ
 
     # [D] ストリーミング完了後、共通関数でFish Audioの音声を生成し自動再生する
     try:
