@@ -108,13 +108,14 @@ def chat_and_speak(user_message, history):
     gemini_history.append({"role": "user", "parts": current_parts})
 
     # [C] Geminiへ送信（複数モデル自動迂回＆Web検索フォールバック付き）
+# [C] Geminiへ送信（3.8 low → 3.6 low を優先）
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
     model_candidates = [
-        "gemini-3.6-flash",
         "gemini-3.8-flash",
+        "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
     ]
@@ -127,10 +128,14 @@ def chat_and_speak(user_message, history):
         target_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
         for use_search in (True, False):
+            generation_config = {"maxOutputTokens": 2048}
+            if model_name in ("gemini-3.8-flash", "gemini-3.6-flash"):
+                generation_config["thinkingConfig"] = {"thinkingLevel": "low"}
+
             gemini_data = {
                 "system_instruction": {"parts": [{"text": knowledge_text}]},
                 "contents": gemini_history,
-                "generationConfig": {"maxOutputTokens": 2048}
+                "generationConfig": generation_config
             }
             if use_search:
                 gemini_data["tools"] = [{"google_search": {}}]
