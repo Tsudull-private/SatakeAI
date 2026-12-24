@@ -238,6 +238,7 @@ def send_feedback(history, feedback_text):
 # ==========================================
 with gr.Blocks(title="佐竹教授 AIチャット") as demo:
     gr.Markdown("## 佐竹教授 AIチャットボット")
+    gr.Markdown("※本アプリは佐竹隆幸氏の著書・研究知見に基づき視点を再現する対話モデルであり、ご本人の発言ではありません。思考を問い直す議論の触媒としてご活用ください。")
     
     # type="messages"が不要になったGradio 6の書き方
     chatbot = gr.Chatbot(label="会話", height=400)
