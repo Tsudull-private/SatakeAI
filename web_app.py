@@ -1,9 +1,11 @@
 import urllib.request
+import urllib.parse
+import urllib.error
 import json
 import os
 import ssl
-import base64       # ←追加（ファイル暗号化用）
-import mimetypes    # ←追加（ファイル種類判定用）
+import base64
+import mimetypes
 import gradio as gr
 
 # ==========================================
@@ -19,6 +21,10 @@ FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "").strip().replace('"', '')
 # ==========================================
 gemini_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent"
 fish_tts_url = "https://api.fish.audio/v1/tts"
+
+# ★ 声質・速度の調整パラメータ（ここを変えるだけで微調整できます）
+FISH_LATENCY = "normal"   # "normal"（品質優先） / "balanced"（標準） / "low"（最速）
+FISH_TEMPERATURE = 0.6    # 0.0〜1.0（低いほど安定・落ち着いた声、高いほど抑揚豊か。標準0.7）
 
 file_path = "knowledge.txt"
 if not os.path.exists(file_path):
@@ -37,26 +43,29 @@ with open(file_path, "r", encoding="utf-8") as file:
     knowledge_text = file.read()
 
 # ==========================================
-# 2. チャットと音声生成の裏側処理
+# 2. チャットと音声生成の裏側処理（yieldによる2段階表示）
 # ==========================================
 def chat_and_speak(user_message, history):
+    history = history or []
+    if not user_message:
+        yield {"text": "", "files": []}, history, None
+        return
+
     gemini_history = []
-    
-    # [A] 過去の履歴をGemini用に変換（Gradio 6の新しい辞書型フォーマットに対応）
+
+    # [A] 過去の履歴をGemini用に変換（Gradio 6の辞書型フォーマット対応）
     for msg in history:
-        # dict型またはオブジェクト型から role と content を取り出す
         r = msg.get("role", "user") if isinstance(msg, dict) else getattr(msg, "role", "user")
         c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
-        
-        # 過去のテキストのみをGeminiに引き継ぐ
+
         if isinstance(c, str) and c.strip():
             role = "user" if r == "user" else "model"
             gemini_history.append({"role": role, "parts": [{"text": str(c)}]})
-    
-    # ユーザーからの入力を取り出す
+
+    # ユーザー入力と添付ファイルを取り出す
     user_text = user_message.get("text", "")
     raw_files = user_message.get("files", [])
-    
+
     files = []
     for f in raw_files:
         if isinstance(f, str):
@@ -66,26 +75,20 @@ def chat_and_speak(user_message, history):
         elif hasattr(f, "path"):
             files.append(f.path)
 
-    # ファイルだけ送られた場合は自動でテキストを補う
     if files and not user_text.strip():
         user_text = "添付ファイルを確認してください。"
 
     # [B] 今回のメッセージとファイルを準備
     current_parts = []
-    
-    # 画像・ファイルを先に追加（APIの仕様遵守）
     for filepath in files:
         if not os.path.exists(filepath):
             continue
-            
         try:
             mime_type, _ = mimetypes.guess_type(filepath)
             if not mime_type:
                 mime_type = "application/octet-stream"
-                
             with open(filepath, "rb") as f:
                 b64_data = base64.b64encode(f.read()).decode('utf-8')
-                
             current_parts.append({
                 "inlineData": {
                     "mimeType": mime_type,
@@ -94,22 +97,21 @@ def chat_and_speak(user_message, history):
             })
         except Exception:
             continue
-            
-    # テキストを最後に追加
+
     if user_text:
         current_parts.append({"text": user_text})
-        
+
     if not current_parts:
-        return {"text": "", "files": []}, history, None
+        yield {"text": "", "files": []}, history, None
+        return
 
     gemini_history.append({"role": "user", "parts": current_parts})
 
-# [C] Geminiへ送信（複数モデルの自動迂回＆Web検索フォールバック付き）
+    # [C] Geminiへ送信（複数モデル自動迂回＆Web検索フォールバック付き）
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
-    # 混雑(503)や制限(429)の際に、上から順番に自動切り替えするモデルのリスト
     model_candidates = [
         "gemini-3.6-flash",
         "gemini-3.8-flash",
@@ -123,8 +125,7 @@ def chat_and_speak(user_message, history):
 
     for model_name in model_candidates:
         target_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        
-        # 1. まず「Web検索あり」を試し、制限されたら「Web検索なし」を試す
+
         for use_search in (True, False):
             gemini_data = {
                 "system_instruction": {"parts": [{"text": knowledge_text}]},
@@ -139,64 +140,74 @@ def chat_and_speak(user_message, history):
                 req = urllib.request.Request(target_url, data=req_body, method='POST')
                 req.add_header('Content-Type', 'application/json')
                 req.add_header('x-goog-api-key', GEMINI_API_KEY)
-                with urllib.request.urlopen(req, context=ctx) as response:
+                with urllib.request.urlopen(req, context=ctx, timeout=20) as response:
                     result = json.loads(response.read().decode('utf-8'))
-                break  # 通信成功したらループを抜ける
+                break
             except urllib.error.HTTPError as e:
                 last_error_code = e.code
                 last_error_detail = e.read().decode('utf-8', errors='ignore')
-                # 503（モデル自体の混雑）の場合は、検索を外しても同じなので即座に次のモデルへ切り替える
                 if e.code == 503:
                     break
                 continue
-        
+            except Exception as e:
+                last_error_code = "TIMEOUT/NET"
+                last_error_detail = str(e)
+                break
+
         if result is not None:
             break
 
-    # すべての予備モデルでも失敗した場合のみエラーを表示（Fish Audioのトークンは消費しない）
+    # すべての予備モデルでも失敗した場合はエラー表示のみ（Fish Audioは呼ばない）
     if result is None:
-        err_msg = f"⚠️ Gemini APIが現在すべて混雑・上限に達しています (HTTP {last_error_code})。\n【詳細】\n{last_error_detail}"
+        err_msg = f"⚠️ Gemini APIが現在すべて混雑・上限に達しています ({last_error_code})。\n【詳細】\n{last_error_detail}"
         history.append({"role": "user", "content": user_text})
         history.append({"role": "assistant", "content": err_msg})
-        return {"text": "", "files": []}, history, None
+        yield {"text": "", "files": []}, history, None
+        return
 
     # 回答テキストを安全に取り出す
     parts = result['candidates'][0]['content'].get('parts', [])
     reply_text = "".join(p.get('text', '') for p in parts if 'text' in p)
     reply_text = reply_text.replace("<", "＜").replace(">", "＞")
-    
-    # [D] Fish Audioで音声生成
-    audio_path = "voice_reply.wav"
+
+    # ==========================================
+    # ★【第1段階】まずテキストだけを即座に画面へ表示する
+    # ==========================================
+    for filepath in files:
+        if os.path.exists(filepath):
+            history.append({"role": "user", "content": gr.FileData(path=filepath)})
+    history.append({"role": "user", "content": user_text})
+    history.append({"role": "assistant", "content": reply_text})
+
+    # 音声欄は一旦 None でリセットし、テキストを先行表示
+    yield {"text": "", "files": []}, history, None
+
+    # ==========================================
+    # ★【第2段階】裏側でFish Audioの音声を生成し、完了次第自動再生する
+    # ==========================================
+    audio_path = "voice_reply.mp3"
     try:
         fish_data = {
             "text": reply_text,
             "reference_id": FISH_VOICE_ID,
-            "format": "wav"
+            "format": "mp3",
+            "latency": FISH_LATENCY,
+            "temperature": FISH_TEMPERATURE
         }
         fish_req_body = json.dumps(fish_data).encode('utf-8')
         fish_req = urllib.request.Request(fish_tts_url, data=fish_req_body, method='POST')
         fish_req.add_header('Authorization', f'Bearer {FISH_AUDIO_API_KEY}')
         fish_req.add_header('Content-Type', 'application/json')
-        # fish_req.add_header('model', 's2.1-pro')  # ★ここを1行追加
-        
-        with urllib.request.urlopen(fish_req, context=ctx) as f_response:
+
+        with urllib.request.urlopen(fish_req, context=ctx, timeout=40) as f_response:
             with open(audio_path, "wb") as f:
                 f.write(f_response.read())
     except Exception:
         audio_path = None
-        reply_text += "\n\n*(※現在、音声APIが一時的に制限に達しているためテキストのみでお答えしています)*"
+        history[-1]["content"] += "\n\n*(※現在、音声APIが一時的に制限に達しているためテキストのみでお答えしています)*"
 
-   # [E] 画面の履歴（history）への反映（★Gradio 6専用フォーマットに修正）
-    for filepath in files:
-        if os.path.exists(filepath):
-            # ファイルの表示も辞書型で返す（Gradio 6の仕様である gr.FileData を使用）
-            history.append({"role": "user", "content": gr.FileData(path=filepath)})
-            
-    # テキストの表示も辞書型で返す
-    history.append({"role": "user", "content": user_text})
-    history.append({"role": "assistant", "content": reply_text})
-    
-    return {"text": "", "files": []}, history, audio_path
+    # 入力欄は gr.update() にして、音声待ち中に打ち始めた次の文字を消さない
+    yield gr.update(), history, audio_path
 
 # ==========================================
 # 3. フィードバック送信処理
@@ -208,7 +219,6 @@ def send_feedback(history, feedback_text):
         return "⚠️ 会話履歴がありません。", feedback_text
 
     last_ai_message = "取得できませんでした"
-    # Gradio 6の辞書型履歴から最後のボットの発言を探す
     for msg in reversed(history):
         r = msg.get("role", "") if isinstance(msg, dict) else getattr(msg, "role", "")
         c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
@@ -240,11 +250,10 @@ def send_feedback(history, feedback_text):
 with gr.Blocks(title="佐竹教授 AIチャット") as demo:
     gr.Markdown("## 佐竹教授 AIチャットボット")
     gr.Markdown("※本アプリは佐竹隆幸氏の著書・研究知見に基づき視点を再現する対話モデルであり、ご本人の発言ではありません。思考を問い直す議論の触媒としてご活用ください。")
-    
-    # type="messages"が不要になったGradio 6の書き方
+
     chatbot = gr.Chatbot(label="会話", height=400)
-    audio_output = gr.Audio(label="音声", autoplay=True, visible=True) 
-    
+    audio_output = gr.Audio(label="音声", autoplay=True, visible=True)
+
     msg = gr.MultimodalTextbox(label="", placeholder="質問やファイルを添付して送信...", interactive=True)
 
     with gr.Accordion("📝 AIの回答に違和感がある場合はこちら", open=False):
@@ -255,7 +264,7 @@ with gr.Blocks(title="佐竹教授 AIチャット") as demo:
         feedback_status = gr.Markdown("")
 
     msg.submit(chat_and_speak, inputs=[msg, chatbot], outputs=[msg, chatbot, audio_output])
-    
+
     feedback_btn.click(
         send_feedback,
         inputs=[chatbot, feedback_msg],
