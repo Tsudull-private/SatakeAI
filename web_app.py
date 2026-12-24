@@ -5,6 +5,7 @@ import json
 import os
 import ssl
 import time
+import tempfile
 import base64
 import mimetypes
 import gradio as gr
@@ -37,7 +38,50 @@ ENTRY_FEEDBACK = "entry.1325197948" # 「違和感の内容」のID
 
 with open("knowledge.txt", "r", encoding="utf-8") as file:
     knowledge_text = file.read()
-    
+
+with open("knowledge.txt", "r", encoding="utf-8") as file:
+    knowledge_text = file.read()
+
+# ★ここから追加（共通の音声生成関数 ＆ あとから音声化ボタン用関数）
+def generate_fish_audio(text):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    fish_data = {
+        "text": text,
+        "reference_id": FISH_VOICE_ID,
+        "format": "mp3",
+        "latency": FISH_LATENCY,
+        "temperature": FISH_TEMPERATURE
+    }
+    fish_req_body = json.dumps(fish_data).encode('utf-8')
+    fish_req = urllib.request.Request(fish_tts_url, data=fish_req_body, method='POST')
+    fish_req.add_header('Authorization', f'Bearer {FISH_AUDIO_API_KEY}')
+    fish_req.add_header('Content-Type', 'application/json')
+
+    t_fish = time.time()
+    with urllib.request.urlopen(fish_req, context=ctx, timeout=40) as f_response:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
+            tmp.write(f_response.read())
+            audio_path = tmp.name
+    print(f"[計測] FishAudio完了: {time.time() - t_fish:.1f}秒 (文字数:{len(text)}字)", flush=True)
+    return audio_path
+
+def speak_last_reply(history):
+    if not history:
+        return None
+    for msg in reversed(history):
+        r = msg.get("role", "") if isinstance(msg, dict) else getattr(msg, "role", "")
+        c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+        if r == "assistant" and isinstance(c, str) and c.strip() and not c.startswith("⚠️"):
+            try:
+                return generate_fish_audio(c)
+            except Exception as e:
+                print(f"[計測] FishAudio失敗(手動): {e}", flush=True)
+                return None
+    return None
+
 # ==========================================
 # 2. チャットと音声生成の裏側処理（ストリーミング＋2段階音声再生）
 # ==========================================
@@ -230,31 +274,15 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
         return
 
     # ★ 音声生成がOFFならFish Audioを呼ばずに終了（トークン消費ゼロ）
-    if not enable_audio:
+  if not enable_audio:
         yield gr.update(), history, None
         return
 
-    # [D] ストリーミング完了後、裏側でFish Audioの音声を生成し自動再生する
-    t_fish_start = time.time()    audio_path = "voice_reply.mp3"
+    # [D] ストリーミング完了後、共通関数でFish Audioの音声を生成し自動再生する
     try:
-        fish_data = {
-            "text": reply_text,
-            "reference_id": FISH_VOICE_ID,
-            "format": "mp3",
-            "latency": FISH_LATENCY,
-            "temperature": FISH_TEMPERATURE
-        }
-        fish_req_body = json.dumps(fish_data).encode('utf-8')
-        fish_req = urllib.request.Request(fish_tts_url, data=fish_req_body, method='POST')
-        fish_req.add_header('Authorization', f'Bearer {FISH_AUDIO_API_KEY}')
-        fish_req.add_header('Content-Type', 'application/json')
-
-        with urllib.request.urlopen(fish_req, context=ctx, timeout=40) as f_response:
-            with open(audio_path, "wb") as f:
-                f.write(f_response.read())
-        print(f"[計測] FishAudio完了: {time.time() - t_fish_start:.1f}秒 (文字数:{len(reply_text)}字)", flush=True)
+        audio_path = generate_fish_audio(reply_text)
     except Exception as e:
-        print(f"[計測] FishAudio失敗: {time.time() - t_fish_start:.1f}秒 ({e})", flush=True)
+        print(f"[計測] FishAudio失敗: {e}", flush=True)
         audio_path = None
         history[-1] = {
             "role": "assistant",
@@ -307,22 +335,26 @@ with gr.Row():
             value=False
         )
         enable_audio = gr.Checkbox(
-            label="🔊 音声を生成する（OFFでテキストのみ）",
-            value=True  # ★初期状態をOFFにしたい場合は False に変更
+            label="🔊 自動で音声生成する（OFFでテキストのみ）",
+            value=False  # 自動生成をデフォルトONにしたい場合は True
         )
+        speak_btn = gr.Button("🎧 直前の回答を音声で聴く", scale=1)  # ★ここに追加
     msg = gr.MultimodalTextbox(label="", placeholder="質問やファイルを添付して送信...", interactive=True)
 
     with gr.Accordion("📝 AIの回答に違和感がある場合はこちら", open=False):
-        gr.Markdown("直前の教授の回答で、事実誤認や不自然な口調があればお知らせください。")
-        with gr.Row():
-            feedback_msg = gr.Textbox(label="違和感の内容", placeholder="例：口調が若すぎる、〇〇という言葉はおかしい...など", scale=4)
-            feedback_btn = gr.Button("報告を送信", scale=1)
-        feedback_status = gr.Markdown("")
+        # ...（ここは変更なし）...
 
     msg.submit(
         chat_and_speak,
-        inputs=[msg, chatbot, use_web_search],
+        inputs=[msg, chatbot, use_web_search, enable_audio],
         outputs=[msg, chatbot, audio_output]
+    )
+
+    # ★ここに追加（ボタンを押したら直前の回答を音声化して再生）
+    speak_btn.click(
+        speak_last_reply,
+        inputs=[chatbot],
+        outputs=[audio_output]
     )
 
     feedback_btn.click(
@@ -330,7 +362,7 @@ with gr.Row():
         inputs=[chatbot, feedback_msg],
         outputs=[feedback_status, feedback_msg]
     )
-
+        
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))
     demo.launch(server_name="0.0.0.0", server_port=port)
