@@ -26,11 +26,6 @@ fish_tts_url = "https://api.fish.audio/v1/tts"
 FISH_LATENCY = "normal"   # "normal"（品質優先） / "balanced"（標準） / "low"（最速）
 FISH_TEMPERATURE = 0.6    # 0.0〜1.0（低いほど安定・落ち着いた声、高いほど抑揚豊か。標準0.7）
 
-file_path = "knowledge.txt"
-if not os.path.exists(file_path):
-    print(f"エラー: '{file_path}' が見つかりません。")
-    exit()
-
 # ==========================================
 # ▼ 新規追加：Googleフォーム設定（ご自身のIDに書き換えてください） ▼
 # ==========================================
@@ -39,13 +34,13 @@ ENTRY_AI_TEXT = "entry.2062956169" # 「AIの回答」のID
 ENTRY_FEEDBACK = "entry.1325197948" # 「違和感の内容」のID
 # ==========================================
 
-with open(file_path, "r", encoding="utf-8") as file:
+with open("knowledge.txt", "r", encoding="utf-8") as file:
     knowledge_text = file.read()
-
+    
 # ==========================================
-# 2. チャットと音声生成の裏側処理（yieldによる2段階表示）
+# 2. チャットと音声生成の裏側処理（ストリーミング＋2段階音声再生）
 # ==========================================
-def chat_and_speak(user_message, history):
+def chat_and_speak(user_message, history, use_web_search):
     history = history or []
     if not user_message:
         yield {"text": "", "files": []}, history, None
@@ -58,7 +53,7 @@ def chat_and_speak(user_message, history):
         r = msg.get("role", "user") if isinstance(msg, dict) else getattr(msg, "role", "user")
         c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
 
-        if isinstance(c, str) and c.strip():
+        if isinstance(c, str) and c.strip() and not c.startswith("⚠️"):
             role = "user" if r == "user" else "model"
             gemini_history.append({"role": role, "parts": [{"text": str(c)}]})
 
@@ -107,8 +102,16 @@ def chat_and_speak(user_message, history):
 
     gemini_history.append({"role": "user", "parts": current_parts})
 
-    # [C] Geminiへ送信（複数モデル自動迂回＆Web検索フォールバック付き）
-# [C] Geminiへ送信（3.8 low → 3.6 low を優先）
+    # 送信直後にユーザーの発言と「思考中」を即座に画面へ反映し、入力欄をクリア
+    for filepath in files:
+        if os.path.exists(filepath):
+            history.append({"role": "user", "content": gr.FileData(path=filepath)})
+    history.append({"role": "user", "content": user_text})
+    status_label = "🌐 最新情報を確認しながら考えています..." if use_web_search else "⏳ 考えています..."
+    history.append({"role": "assistant", "content": status_label})
+    yield {"text": "", "files": []}, history, None
+
+    # [C] Geminiへストリーミング送信（3.8 medium → 3.6 medium 優先）
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -119,77 +122,114 @@ def chat_and_speak(user_message, history):
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
     ]
+    # チェックONなら「検索あり→失敗時は検索なし」、OFFなら「検索なしのみ」
+    search_modes = (True, False) if use_web_search else (False,)
 
-    result = None
+    reply_text = ""
     last_error_code = None
     last_error_detail = ""
+    t_gemini_start = time.time()
 
     for model_name in model_candidates:
-        target_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        target_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse"
 
-        for use_search in (True, False):
+        for search_flag in search_modes:
             generation_config = {"maxOutputTokens": 2048}
             if model_name in ("gemini-3.8-flash", "gemini-3.6-flash"):
-                generation_config["thinkingConfig"] = {"thinkingLevel": "low"}
+                generation_config["thinkingConfig"] = {"thinkingLevel": "medium"}
 
             gemini_data = {
                 "system_instruction": {"parts": [{"text": knowledge_text}]},
                 "contents": gemini_history,
                 "generationConfig": generation_config
             }
-            if use_search:
+            if search_flag:
                 gemini_data["tools"] = [{"google_search": {}}]
+
+            t_try = time.time()
+            first_token_time = None
+            stream_buf = ""
 
             try:
                 req_body = json.dumps(gemini_data).encode('utf-8')
                 req = urllib.request.Request(target_url, data=req_body, method='POST')
                 req.add_header('Content-Type', 'application/json')
                 req.add_header('x-goog-api-key', GEMINI_API_KEY)
-                with urllib.request.urlopen(req, context=ctx, timeout=20) as response:
-                    result = json.loads(response.read().decode('utf-8'))
-                break
+
+                with urllib.request.urlopen(req, context=ctx, timeout=30) as response:
+                    for raw_line in response:
+                        line = raw_line.decode('utf-8', errors='ignore').strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            chunk_json = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+
+                        candidates = chunk_json.get("candidates", [])
+                        if not candidates:
+                            continue
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        delta = "".join(
+                            p.get("text", "") for p in parts
+                            if "text" in p and not p.get("thought")
+                        )
+                        if delta:
+                            if first_token_time is None:
+                                first_token_time = time.time() - t_try
+                            stream_buf += delta.replace("<", "＜").replace(">", "＞")
+                            history[-1] = {"role": "assistant", "content": stream_buf}
+                            yield gr.update(), history, gr.update()
+
+                if stream_buf.strip():
+                    reply_text = stream_buf
+                    ttft_str = f"{first_token_time:.1f}秒" if first_token_time is not None else "-"
+                    print(
+                        f"[計測] Gemini成功: 初文字={ttft_str} / 完了={time.time() - t_try:.1f}秒 "
+                        f"(総計:{time.time() - t_gemini_start:.1f}秒 / model={model_name} / search={search_flag})",
+                        flush=True
+                    )
+                    break
             except urllib.error.HTTPError as e:
                 last_error_code = e.code
                 last_error_detail = e.read().decode('utf-8', errors='ignore')
+                print(
+                    f"[計測] Gemini失敗: {time.time() - t_try:.1f}秒 "
+                    f"(HTTP {e.code} / model={model_name} / search={search_flag})",
+                    flush=True
+                )
                 if e.code == 503:
                     break
                 continue
             except Exception as e:
                 last_error_code = "TIMEOUT/NET"
                 last_error_detail = str(e)
+                print(
+                    f"[計測] Gemini例外: {time.time() - t_try:.1f}秒 "
+                    f"({e} / model={model_name} / search={search_flag})",
+                    flush=True
+                )
+                # 途中まで文章が出ていればそのまま採用、0文字なら次モデルへ迂回
+                if stream_buf.strip():
+                    reply_text = stream_buf
+                    break
                 break
 
-        if result is not None:
+        if reply_text:
             break
 
     # すべての予備モデルでも失敗した場合はエラー表示のみ（Fish Audioは呼ばない）
-    if result is None:
+    if not reply_text:
         err_msg = f"⚠️ Gemini APIが現在すべて混雑・上限に達しています ({last_error_code})。\n【詳細】\n{last_error_detail}"
-        history.append({"role": "user", "content": user_text})
-        history.append({"role": "assistant", "content": err_msg})
-        yield {"text": "", "files": []}, history, None
+        history[-1] = {"role": "assistant", "content": err_msg}
+        yield gr.update(), history, None
         return
 
-    # 回答テキストを安全に取り出す
-    parts = result['candidates'][0]['content'].get('parts', [])
-    reply_text = "".join(p.get('text', '') for p in parts if 'text' in p)
-    reply_text = reply_text.replace("<", "＜").replace(">", "＞")
-
-    # ==========================================
-    # ★【第1段階】まずテキストだけを即座に画面へ表示する
-    # ==========================================
-    for filepath in files:
-        if os.path.exists(filepath):
-            history.append({"role": "user", "content": gr.FileData(path=filepath)})
-    history.append({"role": "user", "content": user_text})
-    history.append({"role": "assistant", "content": reply_text})
-
-    # 音声欄は一旦 None でリセットし、テキストを先行表示
-    yield {"text": "", "files": []}, history, None
-
-    # ==========================================
-    # ★【第2段階】裏側でFish Audioの音声を生成し、完了次第自動再生する
-    # ==========================================
+    # [D] ストリーミング完了後、裏側でFish Audioの音声を生成し自動再生する
+    t_fish_start = time.time()
     audio_path = "voice_reply.mp3"
     try:
         fish_data = {
@@ -207,11 +247,15 @@ def chat_and_speak(user_message, history):
         with urllib.request.urlopen(fish_req, context=ctx, timeout=40) as f_response:
             with open(audio_path, "wb") as f:
                 f.write(f_response.read())
-    except Exception:
+        print(f"[計測] FishAudio完了: {time.time() - t_fish_start:.1f}秒 (文字数:{len(reply_text)}字)", flush=True)
+    except Exception as e:
+        print(f"[計測] FishAudio失敗: {time.time() - t_fish_start:.1f}秒 ({e})", flush=True)
         audio_path = None
-        history[-1]["content"] += "\n\n*(※現在、音声APIが一時的に制限に達しているためテキストのみでお答えしています)*"
+        history[-1] = {
+            "role": "assistant",
+            "content": reply_text + "\n\n*(※現在、音声APIが一時的に制限に達しているためテキストのみでお答えしています)*"
+        }
 
-    # 入力欄は gr.update() にして、音声待ち中に打ち始めた次の文字を消さない
     yield gr.update(), history, audio_path
 
 # ==========================================
@@ -259,6 +303,10 @@ with gr.Blocks(title="佐竹教授 AIチャット") as demo:
     chatbot = gr.Chatbot(label="会話", height=400)
     audio_output = gr.Audio(label="音声", autoplay=True, visible=True)
 
+    use_web_search = gr.Checkbox(
+        label="🌐 最新情報をWeb検索する（時事問題・最新の話題を聞くときだけON）",
+        value=False
+    )
     msg = gr.MultimodalTextbox(label="", placeholder="質問やファイルを添付して送信...", interactive=True)
 
     with gr.Accordion("📝 AIの回答に違和感がある場合はこちら", open=False):
@@ -268,7 +316,11 @@ with gr.Blocks(title="佐竹教授 AIチャット") as demo:
             feedback_btn = gr.Button("報告を送信", scale=1)
         feedback_status = gr.Markdown("")
 
-    msg.submit(chat_and_speak, inputs=[msg, chatbot], outputs=[msg, chatbot, audio_output])
+    msg.submit(
+        chat_and_speak,
+        inputs=[msg, chatbot, use_web_search],
+        outputs=[msg, chatbot, audio_output]
+    )
 
     feedback_btn.click(
         send_feedback,
