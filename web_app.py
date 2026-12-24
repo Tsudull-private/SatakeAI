@@ -83,7 +83,49 @@ def speak_last_reply(history):
     return None
 
 # ==========================================
-# 2. チャットと音声生成の裏側処理（ストリーミング＋2段階音声再生）
+# 2. 音声生成の共通関数（自動生成・あとから音声化の両方で使用）
+# ==========================================
+def generate_fish_audio(text):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    fish_data = {
+        "text": text,
+        "reference_id": FISH_VOICE_ID,
+        "format": "mp3",
+        "latency": FISH_LATENCY,
+        "temperature": FISH_TEMPERATURE
+    }
+    fish_req_body = json.dumps(fish_data).encode('utf-8')
+    fish_req = urllib.request.Request(fish_tts_url, data=fish_req_body, method='POST')
+    fish_req.add_header('Authorization', f'Bearer {FISH_AUDIO_API_KEY}')
+    fish_req.add_header('Content-Type', 'application/json')
+
+    t_fish = time.time()
+    with urllib.request.urlopen(fish_req, context=ctx, timeout=40) as f_response:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
+            tmp.write(f_response.read())
+            audio_path = tmp.name
+    print(f"[計測] FishAudio完了: {time.time() - t_fish:.1f}秒 (文字数:{len(text)}字)", flush=True)
+    return audio_path
+
+def speak_last_reply(history):
+    if not history:
+        return None
+    for msg in reversed(history):
+        r = msg.get("role", "") if isinstance(msg, dict) else getattr(msg, "role", "")
+        c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+        if r == "assistant" and isinstance(c, str) and c.strip() and not c.startswith("⚠️"):
+            try:
+                return generate_fish_audio(c)
+            except Exception as e:
+                print(f"[計測] FishAudio失敗(手動): {e}", flush=True)
+                return None
+    return None
+
+# ==========================================
+# 3. チャットと音声生成の裏側処理（ストリーミング＋2段階音声再生）
 # ==========================================
 def chat_and_speak(user_message, history, use_web_search, enable_audio):
     history = history or []
@@ -93,7 +135,7 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
 
     gemini_history = []
 
-    # [A] 過去の履歴をGemini用に変換（Gradio 6の辞書型フォーマット対応）
+    # [A] 過去の履歴をGemini用に変換
     for msg in history:
         r = msg.get("role", "user") if isinstance(msg, dict) else getattr(msg, "role", "user")
         c = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
@@ -147,7 +189,7 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
 
     gemini_history.append({"role": "user", "parts": current_parts})
 
-    # 送信直後にユーザーの発言と「思考中」を即座に画面へ反映し、入力欄をクリア
+    # 送信直後にユーザーの発言と「思考中」を即座に画面へ反映
     for filepath in files:
         if os.path.exists(filepath):
             history.append({"role": "user", "content": gr.FileData(path=filepath)})
@@ -167,7 +209,6 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash",
     ]
-    # チェックONなら「検索あり→失敗時は検索なし」、OFFなら「検索なしのみ」
     search_modes = (True, False) if use_web_search else (False,)
 
     reply_text = ""
@@ -257,7 +298,6 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
                     f"({e} / model={model_name} / search={search_flag})",
                     flush=True
                 )
-                # 途中まで文章が出ていればそのまま採用、0文字なら次モデルへ迂回
                 if stream_buf.strip():
                     reply_text = stream_buf
                     break
@@ -273,12 +313,12 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
         yield gr.update(), history, None
         return
 
-    # ★ 音声生成がOFFならFish Audioを呼ばずに終了（トークン消費ゼロ）
-    if not enable_audio:          # ← 半角スペース4つ（上の if と縦を揃える）
-        yield gr.update(), history, None  # ← 半角スペース8つ
-        return                            # ← 半角スペース8つ
+    # 音声自動生成がOFFならここで終了（Fish Audioのトークン消費ゼロ）
+    if not enable_audio:
+        yield gr.update(), history, None
+        return
 
-    # [D] ストリーミング完了後、共通関数でFish Audioの音声を生成し自動再生する
+    # [D] ストリーミング完了後、裏側でFish Audioの音声を生成し自動再生する
     try:
         audio_path = generate_fish_audio(reply_text)
     except Exception as e:
@@ -292,7 +332,7 @@ def chat_and_speak(user_message, history, use_web_search, enable_audio):
     yield gr.update(), history, audio_path
 
 # ==========================================
-# 3. フィードバック送信処理
+# 4. フィードバック送信処理
 # ==========================================
 def send_feedback(history, feedback_text):
     if not feedback_text:
@@ -327,22 +367,34 @@ def send_feedback(history, feedback_text):
     return "✅ 報告を送信しました！ご協力ありがとうございます。", ""
 
 # ==========================================
-# 4. Web画面（UI）のレイアウト
+# 5. Web画面（UI）のレイアウト
 # ==========================================
-with gr.Row():
+with gr.Blocks(title="佐竹教授 AIチャット") as demo:
+    gr.Markdown("## 佐竹教授 AIチャットボット")
+    gr.Markdown("※本アプリは佐竹隆幸氏の著書・研究知見に基づき視点を再現する対話モデルであり、ご本人の発言ではありません。思考を問い直す議論の触媒としてご活用ください。")
+
+    chatbot = gr.Chatbot(label="会話", height=400)
+    audio_output = gr.Audio(label="音声", autoplay=True, visible=True)
+
+    with gr.Row():
         use_web_search = gr.Checkbox(
             label="🌐 最新情報をWeb検索する（時事問題・最新の話題を聞くときだけON）",
             value=False
         )
         enable_audio = gr.Checkbox(
             label="🔊 自動で音声生成する（OFFでテキストのみ）",
-            value=False  # 自動生成をデフォルトONにしたい場合は True
+            value=False
         )
-        speak_btn = gr.Button("🎧 直前の回答を音声で聴く", scale=1)  # ★ここに追加
+        speak_btn = gr.Button("🎧 直前の回答を音声で聴く", scale=1)
+
     msg = gr.MultimodalTextbox(label="", placeholder="質問やファイルを添付して送信...", interactive=True)
 
     with gr.Accordion("📝 AIの回答に違和感がある場合はこちら", open=False):
-        # ...（ここは変更なし）...
+        gr.Markdown("直前の教授の回答で、事実誤認や不自然な口調があればお知らせください。")
+        with gr.Row():
+            feedback_msg = gr.Textbox(label="違和感の内容", placeholder="例：口調が若すぎる、〇〇という言葉はおかしい...など", scale=4)
+            feedback_btn = gr.Button("報告を送信", scale=1)
+        feedback_status = gr.Markdown("")
 
     msg.submit(
         chat_and_speak,
@@ -350,7 +402,6 @@ with gr.Row():
         outputs=[msg, chatbot, audio_output]
     )
 
-    # ★ここに追加（ボタンを押したら直前の回答を音声化して再生）
     speak_btn.click(
         speak_last_reply,
         inputs=[chatbot],
@@ -362,7 +413,7 @@ with gr.Row():
         inputs=[chatbot, feedback_msg],
         outputs=[feedback_status, feedback_msg]
     )
-        
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 7860))
     demo.launch(server_name="0.0.0.0", server_port=port)
